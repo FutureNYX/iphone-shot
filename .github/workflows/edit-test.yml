@@ -1,0 +1,62 @@
+name: edit-test
+# Runs a self-driving test page in real iOS Safari (iOS Simulator on a GitHub Mac): the page presses its own
+# buttons, logs where the video really is, and posts the log back to a small server on the Mac.
+# The page itself comes from the TEST_PAGE secret (gzip+base64) so nothing private is in this public repo;
+# the results are encrypted with the OUT_KEY secret before upload.
+on:
+  workflow_dispatch:
+    inputs:
+      device: {description: "Simulator device", default: "iPhone 15"}
+      runs: {description: "Space-separated page variants (query strings)", default: "name=a"}
+jobs:
+  test:
+    runs-on: macos-15
+    timeout-minutes: 25
+    env:
+      DEVICE: ${{ inputs.device }}
+      RUNS: ${{ inputs.runs }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Page and server
+        env: {TEST_PAGE: "${{ secrets.TEST_PAGE }}", SERVE: "${{ secrets.SERVE_PY }}"}
+        run: |
+          mkdir -p site/t out
+          echo "$TEST_PAGE" | base64 -d | gunzip > site/t/index.html
+          echo "$SERVE" | base64 -d | gunzip > serve.py
+          ls -la site/t
+          nohup python3 serve.py site out 8000 > server.log 2>&1 &
+          sleep 2; curl -s -o /dev/null -w "local page %{http_code}\n" http://localhost:8000/t/index.html
+      - name: Boot the simulator
+        run: |
+          RT=$(xcrun simctl list runtimes -j | python3 -c "import json,sys; r=[x for x in json.load(sys.stdin)['runtimes'] if x['platform']=='iOS' and x['isAvailable']]; print(r[-1]['identifier'])")
+          echo "runtime $RT"
+          UDID=$(xcrun simctl create t "$DEVICE" "$RT")
+          echo "UDID=$UDID" >> "$GITHUB_ENV"
+          xcrun simctl boot "$UDID"
+          xcrun simctl bootstatus "$UDID" -b
+          xcrun simctl openurl "$UDID" "https://example.com"
+          sleep 25
+      - name: Run the page in Safari
+        run: |
+          for q in $RUNS; do
+            n=$(echo "$q" | sed 's/.*name=\([A-Za-z0-9_-]*\).*/\1/')
+            xcrun simctl io "$UDID" recordVideo --codec h264 --force "out/screen-$n.mp4" &
+            REC=$!
+            sleep 2
+            xcrun simctl openurl "$UDID" "http://localhost:8000/t/index.html?$q"
+            for i in $(seq 1 120); do [ -f "out/log-$n.json" ] && break; sleep 1; done
+            sleep 2
+            kill -INT $REC; wait $REC || true
+            xcrun simctl io "$UDID" screenshot "out/end-$n.png" || true
+            ls -la out
+          done
+      - name: Encrypt results
+        env: {OUT_KEY: "${{ secrets.OUT_KEY }}"}
+        run: |
+          tar czf r.tgz out server.log
+          openssl enc -aes-256-cbc -pbkdf2 -salt -in r.tgz -out r.enc -pass env:OUT_KEY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: r
+          path: r.enc
+          retention-days: 1
